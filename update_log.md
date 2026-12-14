@@ -507,3 +507,4 @@ Atualizado em Thu Dec 10 12:30:54 UTC 2026
 Atualizado em Fri Dec 11 13:12:01 UTC 2026
 Atualizado em Sat Dec 12 13:19:02 UTC 2026
 Atualizado em Sun Dec 13 11:12:19 UTC 2026
+Atualizado em Mon Dec 14 11:57:38 UTC 2026
