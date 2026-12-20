@@ -16,7 +16,9 @@ Principais ajustes QA‑driven:
 import sys
 import os
 import shutil
+import threading
 from typing import Optional
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import yt_dlp
 from PySide6.QtWidgets import (
@@ -33,24 +35,91 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QThread, QObject, Signal, Slot, Qt
 
 
+def normalize_youtube_video_url(url: str) -> str:
+    try:
+        parsed_url = urlsplit(url)
+    except ValueError:
+        return url
+    hostname = (parsed_url.hostname or "").lower()
+    video_id = None
+
+    if hostname == "youtu.be":
+        path_parts = parsed_url.path.strip("/").split("/")
+        if len(path_parts) == 1:
+            video_id = path_parts[0]
+    elif hostname in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+    } and parsed_url.path.rstrip("/") == "/watch":
+        video_id = parse_qs(parsed_url.query).get("v", [None])[0]
+
+    if not video_id:
+        return url
+
+    return urlunsplit((
+        "https",
+        "www.youtube.com",
+        "/watch",
+        urlencode({"v": video_id}),
+        "",
+    ))
+
+
+def _available_js_runtimes() -> dict:
+    runtimes = {}
+    for runtime in ("deno", "node"):
+        runtime_path = shutil.which(runtime)
+        if runtime_path:
+            runtimes[runtime] = {"path": runtime_path}
+    return runtimes
+
+
 # -------------------- Trabalhador para ANÁLISE -------------------- #
 class AnalysisWorker(QObject):
     finished = Signal(dict)
     error = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, url: str):
         super().__init__()
-        self.url = url
+        self.url = normalize_youtube_video_url(url)
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
 
     @Slot()
     def run(self):
         try:
-            ydl_opts = {"quiet": True, "no_warnings": True}
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "socket_timeout": 15,
+                "retries": 1,
+                "extractor_retries": 1,
+            }
+            js_runtimes = _available_js_runtimes()
+            if js_runtimes:
+                ydl_opts["js_runtimes"] = js_runtimes
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info_dict = ydl.extract_info(self.url, download=False)
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
             self.finished.emit(info_dict)
-        except yt_dlp.utils.YoutubeDLError as exc:
-            self.error.emit(f"Falha ao analisar a URL: {exc}")
+        except Exception as exc:
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                detail = str(exc) or exc.__class__.__name__
+                self.error.emit(f"Falha ao analisar a URL: {detail}")
 
 
 # -------------------- Trabalhador para DOWNLOAD ------------------- #
@@ -58,6 +127,7 @@ class DownloadWorker(QObject):
     progress = Signal(int)
     finished = Signal(str)
     error = Signal(str)
+    cancelled = Signal()
 
     def __init__(
         self,
@@ -67,17 +137,24 @@ class DownloadWorker(QObject):
         audio_format: str = "mp3",
     ):
         super().__init__()
-        self.url = url
+        self.url = normalize_youtube_video_url(url)
         self.info_dict = info_dict
         self.audio_only = audio_only
         self.audio_format = audio_format
         self._finished_filename: Optional[str] = None
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
 
     # --- progress hook --- #
     def progress_hook(self, d):
+        if self._cancel_event.is_set():
+            raise yt_dlp.utils.DownloadCancelled("Download cancelado pelo usuário.")
+
         status = d.get("status")
         if status == "downloading":
-            percent_str = d["_percent_str"].strip().replace("%", "")
+            percent_str = d.get("_percent_str", "").strip().replace("%", "")
             try:
                 self.progress.emit(int(float(percent_str)))
             except ValueError:
@@ -88,6 +165,9 @@ class DownloadWorker(QObject):
                 self._finished_filename = os.path.basename(filename)
 
     def postprocessor_hook(self, d):
+        if self._cancel_event.is_set():
+            raise yt_dlp.utils.DownloadCancelled("Download cancelado pelo usuário.")
+
         if d.get("status") == "finished":
             filepath = (d.get("info_dict") or {}).get("filepath")
             if filepath:
@@ -96,6 +176,10 @@ class DownloadWorker(QObject):
     @Slot()
     def run(self):
         try:
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+
             download_path = os.path.join(os.getcwd(), "Downloads")
             os.makedirs(download_path, exist_ok=True)
 
@@ -103,19 +187,22 @@ class DownloadWorker(QObject):
                 'outtmpl': os.path.join(download_path, '%(title)s.%(ext)s'),
                 'progress_hooks': [self.progress_hook],
                 'postprocessor_hooks': [self.postprocessor_hook],
+                'socket_timeout': 15,
             }
+            js_runtimes = _available_js_runtimes()
+            if js_runtimes:
+                ydl_opts["js_runtimes"] = js_runtimes
 
             if self.audio_only:
-                audio_postprocessor = {
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': self.audio_format,
-                }
-                if self.audio_format in {'mp3', 'aac', 'm4a', 'opus', 'vorbis'}:
-                    audio_postprocessor['preferredquality'] = '192'
-                ydl_opts.update({
-                    'format': 'bestaudio/best',
-                    'postprocessors': [audio_postprocessor],
-                })
+                ydl_opts["format"] = "bestaudio/best"
+                if self.audio_format != "best":
+                    audio_postprocessor = {
+                        'key': 'FFmpegExtractAudio',
+                        'preferredcodec': self.audio_format,
+                    }
+                    if self.audio_format in {'mp3', 'aac', 'm4a', 'opus', 'vorbis'}:
+                        audio_postprocessor['preferredquality'] = '192'
+                    ydl_opts["postprocessors"] = [audio_postprocessor]
             else:
                 ydl_opts.update({
                     'format': 'bestvideo*+bestaudio/best',
@@ -125,11 +212,13 @@ class DownloadWorker(QObject):
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([self.url])
 
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+
             extension = "mp4"
             if self.audio_only:
-                extension = self.audio_format
-                if extension == "best":
-                    extension = self.info_dict.get("ext", "m4a")
+                extension = "m4a" if self.audio_format == "best" else self.audio_format
             fallback_name = (
                 yt_dlp.utils.sanitize_filename(self.info_dict.get("title", "download"))
                 + f".{extension}"
@@ -137,8 +226,14 @@ class DownloadWorker(QObject):
             final_name = self._finished_filename or fallback_name
             self.finished.emit(final_name)
 
-        except (yt_dlp.utils.YoutubeDLError, OSError) as e:
-            self.error.emit(f"Erro durante o download: {e}")
+        except Exception as exc:
+            if self._cancel_event.is_set() or isinstance(
+                exc, yt_dlp.utils.DownloadCancelled
+            ):
+                self.cancelled.emit()
+            else:
+                detail = str(exc) or exc.__class__.__name__
+                self.error.emit(f"Erro durante o download: {detail}")
 
 
 # ----------------------- Classe Principal ------------------------- #
@@ -164,6 +259,9 @@ class MainWindow(QWidget):
         self.url_entry.textChanged.connect(self._on_url_changed)
 
         self.analyze_button = QPushButton("Analisar URL")
+        self.cancel_button = QPushButton("Cancelar")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_operation)
 
         self.download_type_combo = QComboBox()
         self.download_type_combo.addItem("Vídeo", False)
@@ -198,6 +296,7 @@ class MainWindow(QWidget):
         url_layout = QHBoxLayout()
         url_layout.addWidget(self.url_entry)
         url_layout.addWidget(self.analyze_button)
+        url_layout.addWidget(self.cancel_button)
 
         download_options_layout = QHBoxLayout()
         download_options_layout.addWidget(QLabel("Baixar como:"))
@@ -253,6 +352,9 @@ class MainWindow(QWidget):
             self.status_bar.showMessage("Erro: insira uma URL.")
             return
 
+        self.video_info = None
+        self.video_title_label.setText("…")
+        self.video_quality_label.setText("…")
         self._set_ui_enabled(False)
         self.status_bar.showMessage("Analisando URL… aguarde.")
 
@@ -263,8 +365,10 @@ class MainWindow(QWidget):
         self.thread.started.connect(self.worker.run)
         self.worker.finished.connect(self.on_analysis_finished)
         self.worker.error.connect(self.on_error)
+        self.worker.cancelled.connect(self.on_operation_cancelled)
         self.worker.finished.connect(self.cleanup_thread)
         self.worker.error.connect(self.cleanup_thread)
+        self.worker.cancelled.connect(self.cleanup_thread)
 
         self.thread.start()
 
@@ -275,7 +379,11 @@ class MainWindow(QWidget):
         if not self.video_info:
             self.status_bar.showMessage("Erro: analise um vídeo antes de baixar.")
             return
-        if not shutil.which("ffmpeg"):
+        needs_ffmpeg = (
+            not self.download_type_combo.currentData()
+            or self.audio_format_combo.currentData() != "best"
+        )
+        if needs_ffmpeg and not shutil.which("ffmpeg"):
             self.status_bar.showMessage(
                 "FFmpeg não encontrado. Instale-o e adicione-o ao PATH."
             )
@@ -297,10 +405,20 @@ class MainWindow(QWidget):
         self.worker.progress.connect(self.update_progress)
         self.worker.finished.connect(self.on_download_finished)
         self.worker.error.connect(self.on_error)
+        self.worker.cancelled.connect(self.on_operation_cancelled)
         self.worker.finished.connect(self.cleanup_thread)
         self.worker.error.connect(self.cleanup_thread)
+        self.worker.cancelled.connect(self.cleanup_thread)
 
         self.thread.start()
+
+    def cancel_operation(self):
+        if isinstance(self.worker, (AnalysisWorker, DownloadWorker)):
+            self.worker.cancel()
+            self.cancel_button.setEnabled(False)
+            self.status_bar.showMessage(
+                "Cancelamento solicitado; aguardando a operação encerrar…"
+            )
 
     # ---------- cleanup ---------- #
     def cleanup_thread(self):
@@ -341,6 +459,11 @@ class MainWindow(QWidget):
         self.status_bar.showMessage(f"Download concluído: {filename}", 10000)
         self._set_ui_enabled(True)
 
+    @Slot()
+    def on_operation_cancelled(self):
+        self.status_bar.showMessage("Operação cancelada.", 10000)
+        self._set_ui_enabled(True)
+
     @Slot(str)
     def on_error(self, msg: str):
         self.status_bar.showMessage(msg, 15000)
@@ -350,6 +473,7 @@ class MainWindow(QWidget):
     def _set_ui_enabled(self, enabled: bool):
         self.url_entry.setEnabled(enabled)
         self.analyze_button.setEnabled(enabled)
+        self.cancel_button.setEnabled(not enabled)
         self.download_type_combo.setEnabled(enabled)
         self.audio_format_combo.setEnabled(enabled)
         # só habilita download se já houve análise bem‑sucedida

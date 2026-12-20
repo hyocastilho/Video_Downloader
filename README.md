@@ -7,13 +7,15 @@ Aplicativo gráfico para analisar vídeos do YouTube e baixá-los como vídeo ou
 - Análise da URL para mostrar o título e a resolução máxima disponível.
 - Download de vídeo em MP4, combinando vídeo e áudio quando necessário.
 - Download somente do áudio com escolha de formato: melhor disponível, MP3, WAV, M4A, AAC, FLAC, Opus, Vorbis ou ALAC.
-- Conversões e mesclagem executadas em segundo plano, com progresso na interface.
+- Análise e downloads executados em segundo plano, com botão para cancelar e progresso durante o download.
+- A análise ignora playlists e usa tempo limite nas conexões para evitar esperas indefinidas.
 - Mensagens de erro do yt-dlp exibidas para facilitar o diagnóstico.
 - Arquivos salvos na pasta `Downloads`, criada no diretório de onde o aplicativo foi iniciado.
 
 ## Requisitos
 
 - Python 3.13 recomendado.
+- Node.js ou Deno instalado para o yt-dlp resolver os desafios JavaScript atuais do YouTube. O aplicativo detecta esses runtimes automaticamente.
 - FFmpeg instalado e disponível no `PATH`. Ele é necessário para mesclar vídeo e áudio e para converter o áudio para formatos como MP3 e WAV.
 - Conexão com a internet e uma URL de vídeo que possa ser acessada pelo yt-dlp.
 
@@ -108,10 +110,11 @@ python Video_Downloader.py
 
 1. Cole uma URL acessível e clique em **Analisar URL**.
 2. Escolha **Vídeo** ou **Som somente**.
-3. Para áudio, selecione o formato desejado. **Melhor disponível** preserva o formato de áudio que o yt-dlp selecionar; MP3, WAV e os demais formatos convertem o áudio usando FFmpeg.
+3. Para áudio, selecione o formato desejado. **Melhor disponível** preserva o formato de áudio que o yt-dlp selecionar e não exige FFmpeg; MP3, WAV e os demais formatos convertem o áudio usando FFmpeg.
 4. Clique em **Baixar Vídeo** ou **Baixar Áudio**. O arquivo aparecerá na pasta `Downloads`.
 
 WAV é um formato sem compressão e pode ocupar bastante espaço. Formatos como MP3 e AAC são comprimidos.
+O cancelamento de downloads interrompe a transferência na próxima atualização de progresso. Durante a análise, o cancelamento é concluído quando a requisição de rede em andamento termina (tempo limite de 15 segundos).
 
 ## Atualizar dependências
 
@@ -124,6 +127,8 @@ python -m pip install --upgrade -r requirements.txt
 ## Solução de problemas
 
 - **“FFmpeg não encontrado”**: instale o FFmpeg, adicione sua pasta ao `PATH` e reinicie o terminal e o aplicativo.
+- **Download somente de áudio**: a opção **Melhor disponível** baixa o áudio sem conversão; os outros formatos exigem FFmpeg no `PATH`.
+- **Erro HTTP 403 ou formatos de áudio ausentes no YouTube**: instale Node.js ou Deno, atualize as dependências e reinicie o aplicativo. O yt-dlp precisa de um runtime JavaScript para extrair alguns formatos; o aplicativo habilita automaticamente os runtimes encontrados no `PATH`.
 - **Falha ao analisar a URL**: confira se a URL está correta e se o vídeo pode ser reproduzido no seu navegador. Vídeos privados, indisponíveis na região ou que exijam autenticação podem não ser acessíveis pelo yt-dlp. A mensagem exibida inclui o detalhe retornado pela ferramenta.
 - **Erro do yt-dlp em vídeos do YouTube**: atualize as dependências com o comando acima e tente novamente. Mudanças no YouTube podem afetar a extração; alguns vídeos também podem estar indisponíveis para ferramentas externas.
 - **PowerShell não ativa o ambiente ou usa outro Python**: feche os terminais que já estavam abertos e use os comandos diretos `.\.venv\Scripts\python.exe` acima. No PowerShell, `Activate.ps1` é o script de ativação; `activate.bat` é destinado ao Prompt de Comando.
