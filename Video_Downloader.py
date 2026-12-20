@@ -4,15 +4,18 @@ PyDownloader Moderno – versão revisada
 
 Principais ajustes QA‑driven:
 • Formato mais flexível (bestvideo*+bestaudio / best) + merge_output_format="mp4" – cobre WebM.
+• Download somente de áudio com seleção de formato e conversão via FFmpeg.
 • Captura do nome do arquivo realmente gerado via progress_hook (status=='finished').
 • Emissão de sinal finished apenas depois da fusão, com nome correto.
 • Limpeza de threads/objetos usando deleteLater() e integração com aboutToQuit.
 • Melhor detecção de qualidade do vídeo na análise.
+• Erros de análise do yt-dlp exibidos com o motivo retornado pela ferramenta.
 • UI: título quebrável, botão de download desabilitado se URL for alterada.
 """
 
 import sys
 import os
+import shutil
 from typing import Optional
 
 import yt_dlp
@@ -25,6 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QLabel,
     QStatusBar,
+    QComboBox,
 )
 from PySide6.QtCore import QThread, QObject, Signal, Slot, Qt
 
@@ -45,8 +49,8 @@ class AnalysisWorker(QObject):
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info_dict = ydl.extract_info(self.url, download=False)
             self.finished.emit(info_dict)
-        except Exception:
-            self.error.emit("Erro de análise (yt‑dlp): verifique a URL.")
+        except yt_dlp.utils.YoutubeDLError as exc:
+            self.error.emit(f"Falha ao analisar a URL: {exc}")
 
 
 # -------------------- Trabalhador para DOWNLOAD ------------------- #
@@ -55,10 +59,18 @@ class DownloadWorker(QObject):
     finished = Signal(str)
     error = Signal(str)
 
-    def __init__(self, url: str, info_dict: dict):
+    def __init__(
+        self,
+        url: str,
+        info_dict: dict,
+        audio_only: bool = False,
+        audio_format: str = "mp3",
+    ):
         super().__init__()
         self.url = url
         self.info_dict = info_dict
+        self.audio_only = audio_only
+        self.audio_format = audio_format
         self._finished_filename: Optional[str] = None
 
     # --- progress hook --- #
@@ -71,8 +83,15 @@ class DownloadWorker(QObject):
             except ValueError:
                 pass  # ignore parse errors
         elif status == "finished":
-            # yt‑dlp fornece o nome real do arquivo já convertido/mesclado
-            self._finished_filename = os.path.basename(d.get("filename", "video.mp4"))
+            filename = d.get("filename")
+            if filename:
+                self._finished_filename = os.path.basename(filename)
+
+    def postprocessor_hook(self, d):
+        if d.get("status") == "finished":
+            filepath = (d.get("info_dict") or {}).get("filepath")
+            if filepath:
+                self._finished_filename = os.path.basename(filepath)
 
     @Slot()
     def run(self):
@@ -81,24 +100,44 @@ class DownloadWorker(QObject):
             os.makedirs(download_path, exist_ok=True)
 
             ydl_opts = {
-                'format': 'bestvideo*+bestaudio/best',
-                'merge_output_format': 'mp4',
                 'outtmpl': os.path.join(download_path, '%(title)s.%(ext)s'),
                 'progress_hooks': [self.progress_hook],
-                # A LINHA 'ffmpeg_location' FOI REMOVIDA DAQUI
+                'postprocessor_hooks': [self.postprocessor_hook],
             }
 
+            if self.audio_only:
+                audio_postprocessor = {
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': self.audio_format,
+                }
+                if self.audio_format in {'mp3', 'aac', 'm4a', 'opus', 'vorbis'}:
+                    audio_postprocessor['preferredquality'] = '192'
+                ydl_opts.update({
+                    'format': 'bestaudio/best',
+                    'postprocessors': [audio_postprocessor],
+                })
+            else:
+                ydl_opts.update({
+                    'format': 'bestvideo*+bestaudio/best',
+                    'merge_output_format': 'mp4',
+                })
+
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                # chamada blocante – inclui fusão
                 ydl.download([self.url])
 
-            # se por alguma razão o hook não capturou – fallback
-            final_name = self._finished_filename or (
-                yt_dlp.utils.sanitize_filename(self.info_dict.get("title", "video")) + ".mp4"
+            extension = "mp4"
+            if self.audio_only:
+                extension = self.audio_format
+                if extension == "best":
+                    extension = self.info_dict.get("ext", "m4a")
+            fallback_name = (
+                yt_dlp.utils.sanitize_filename(self.info_dict.get("title", "download"))
+                + f".{extension}"
             )
+            final_name = self._finished_filename or fallback_name
             self.finished.emit(final_name)
 
-        except Exception as e:
+        except (yt_dlp.utils.YoutubeDLError, OSError) as e:
             self.error.emit(f"Erro durante o download: {e}")
 
 
@@ -107,7 +146,7 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PyDownloader Moderno – QA Edition")
-        self.setGeometry(300, 300, 520, 260)
+        self.setGeometry(300, 300, 560, 320)
 
         self.video_info: Optional[dict] = None
         self.thread: Optional[QThread] = None
@@ -125,6 +164,19 @@ class MainWindow(QWidget):
         self.url_entry.textChanged.connect(self._on_url_changed)
 
         self.analyze_button = QPushButton("Analisar URL")
+
+        self.download_type_combo = QComboBox()
+        self.download_type_combo.addItem("Vídeo", False)
+        self.download_type_combo.addItem("Somente áudio", True)
+        self.download_type_combo.currentIndexChanged.connect(
+            self._on_download_type_changed
+        )
+
+        self.audio_format_label = QLabel("Formato do áudio:")
+        self.audio_format_combo = QComboBox()
+        self.audio_format_combo.addItem("Melhor disponível", "best")
+        for audio_format in ("mp3", "wav", "m4a", "aac", "flac", "opus", "vorbis", "alac"):
+            self.audio_format_combo.addItem(audio_format.upper(), audio_format)
 
         self.title_label = QLabel("Título do Vídeo:")
         self.video_title_label = QLabel("…")
@@ -147,8 +199,15 @@ class MainWindow(QWidget):
         url_layout.addWidget(self.url_entry)
         url_layout.addWidget(self.analyze_button)
 
+        download_options_layout = QHBoxLayout()
+        download_options_layout.addWidget(QLabel("Baixar como:"))
+        download_options_layout.addWidget(self.download_type_combo)
+        download_options_layout.addWidget(self.audio_format_label)
+        download_options_layout.addWidget(self.audio_format_combo)
+
         main_layout.addWidget(self.url_label)
         main_layout.addLayout(url_layout)
+        main_layout.addLayout(download_options_layout)
         main_layout.addSpacing(15)
         main_layout.addWidget(self.title_label)
         main_layout.addWidget(self.video_title_label)
@@ -162,6 +221,7 @@ class MainWindow(QWidget):
         # signals
         self.analyze_button.clicked.connect(self.start_analysis)
         self.download_button.clicked.connect(self.start_download)
+        self._on_download_type_changed()
 
     # ---------- slots & helpers ---------- #
     def _on_url_changed(self):
@@ -174,6 +234,14 @@ class MainWindow(QWidget):
 
     def _thread_running(self) -> bool:
         return self.thread is not None and self.thread.isRunning()
+
+    def _on_download_type_changed(self):
+        audio_only = self.download_type_combo.currentData()
+        self.audio_format_label.setVisible(audio_only)
+        self.audio_format_combo.setVisible(audio_only)
+        self.download_button.setText(
+            "Baixar Áudio" if audio_only else "Baixar Vídeo"
+        )
 
     def start_analysis(self):
         if self._thread_running():
@@ -207,12 +275,22 @@ class MainWindow(QWidget):
         if not self.video_info:
             self.status_bar.showMessage("Erro: analise um vídeo antes de baixar.")
             return
+        if not shutil.which("ffmpeg"):
+            self.status_bar.showMessage(
+                "FFmpeg não encontrado. Instale-o e adicione-o ao PATH."
+            )
+            return
 
         self._set_ui_enabled(False)
         self.status_bar.showMessage("Iniciando download…")
 
         self.thread = QThread(self)
-        self.worker = DownloadWorker(self.url_entry.text(), self.video_info)
+        self.worker = DownloadWorker(
+            self.url_entry.text(),
+            self.video_info,
+            audio_only=self.download_type_combo.currentData(),
+            audio_format=self.audio_format_combo.currentData(),
+        )
         self.worker.moveToThread(self.thread)
 
         self.thread.started.connect(self.worker.run)
@@ -265,13 +343,15 @@ class MainWindow(QWidget):
 
     @Slot(str)
     def on_error(self, msg: str):
-        self.status_bar.showMessage(msg, 10000)
+        self.status_bar.showMessage(msg, 15000)
         self._set_ui_enabled(True)
 
     # ---------- helpers ---------- #
     def _set_ui_enabled(self, enabled: bool):
         self.url_entry.setEnabled(enabled)
         self.analyze_button.setEnabled(enabled)
+        self.download_type_combo.setEnabled(enabled)
+        self.audio_format_combo.setEnabled(enabled)
         # só habilita download se já houve análise bem‑sucedida
         self.download_button.setEnabled(enabled and self.video_info is not None)
 
